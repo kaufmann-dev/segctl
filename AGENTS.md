@@ -1,6 +1,9 @@
 # Repository Instructions
 
-To use `segctl` on scans, read `.agents/skills/segctl/SKILL.md`. This file is about changing the code.
+To use `segctl` on scans, read the `skull-modeling` skill. It is the only guide for `segctl` and `maskctl`, and lives in the
+dotfiles repository: `../dotfiles/dot_agents/skills/skull-modeling/`
+([GitHub](https://github.com/kaufmann-dev/dotfiles/tree/main/dot_agents/skills/skull-modeling)). This file is about
+changing the code.
 
 ## Build and Verification
 
@@ -27,7 +30,9 @@ cargo test --release    # debug builds are far too slow
 - Never install or update TotalSegmentator from `segctl`; other programs use the same installation.
 - Never store or print patient fields of a DICOM header. The only network access is the download of missing
   weights in `model run`.
-- A change to commands or options also changes `README.md` and the skill.
+- A change to commands, options, defaults, or stored files also changes `README.md` and the skill, in the same piece of
+  work: `references/scan-to-labelmap.md`, and `scripts/prepare_teeth.py`, which reads `.segwork/` directly. Do not add a
+  second guide or a skill to this repository.
 
 ## Geometry
 

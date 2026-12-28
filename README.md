@@ -3,7 +3,7 @@
 [Quick Start](#quick-start) · [Commands](#commands) · [How It Works](#how-it-works) ·
 [Development](#development) · [Agent Skill][skill]
 
-[skill]: .agents/skills/segctl/SKILL.md
+[skill]: https://github.com/kaufmann-dev/dotfiles/tree/main/dot_agents/skills/skull-modeling
 
 Rust CLI that turns CT scans into a first 3D labelmap, made to be used by AI agents. It runs
 [TotalSegmentator](https://github.com/wasserth/TotalSegmentator), merges several partial scans of one person
