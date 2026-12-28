@@ -3,11 +3,13 @@
 //! Every voxel gets a chance of being bone from the model, the grey values and the seeds. Then
 //! neighbours agree with each other unless an edge in the scan lies between them (a random walker
 //! with priors). Current labels at the border of the region stay, so that no ridge appears there.
+//! Earlier decisions about single voxels stay as well.
 
 use std::{path::Path, time::Instant};
 
 use maskctl::{
     geometry::VoxelBox,
+    math::topology::connected_components_3d,
     ops::harness::{EditOptions, finalize_edit, parse_sweep_spec, run_parameter_sweep},
     render::raycast::RenderMode,
     store::{
@@ -26,10 +28,12 @@ use crate::{
     wall,
 };
 
+/// Name of these edits in the history of the workspace.
+const COMMAND: &str = "refine";
 const MAX_VOXELS: u64 = 8_000_000;
 /// Over this distance from the border of the region, the evidence takes over from the labels.
 const FADE_MM: f64 = 2.0;
-/// New bone without contact to old bone must be at least this large.
+/// Smaller loose pieces of bone are removed.
 const MIN_PIECE_MM3: f64 = 2.0;
 /// A seed also counts for similar voxels up to about this distance.
 const SEED_MM: f64 = 1.5;
@@ -112,7 +116,10 @@ pub fn run(store: &Store, options: &Options) -> Result<Value> {
     let fusion = Fusion::load(store, &align::load(store)?, Some(grid.clone()), 1.0)?;
     let signals = Signals::new(&fusion, bbox.padded(PAD, grid.dimensions), grid.spacing);
     let old = parent.load_roi(&ws.objects_dir(), signals.region.bbox)?;
-    let seeds = Seeds::new(options.bone, options.empty, &signals, grid.spacing);
+    let mut seeds = Seeds::from_history(&ws, head, &signals.region)?;
+    seeds.draw(options.bone, BONE);
+    seeds.draw(options.empty, EMPTY);
+    seeds.spread(&signals, grid.spacing);
 
     let solve = |weights: Weights| -> Result<(RevisionManifest, ChangeStats)> {
         let new = signals.solve(&fusion, &old, bbox, &weights, &seeds, grid.spacing);
@@ -121,7 +128,7 @@ pub fn run(store: &Store, options: &Options) -> Result<Value> {
     let volume = grid.voxel_volume_mm3();
     let describe = |weights: Weights, stats: &ChangeStats| {
         (
-            json!({ "weights": weights, "seeds": options.bone.len() + options.empty.len() }),
+            json!({ "weights": weights, "bone": options.bone, "empty": options.empty }),
             format!(
                 "refine {bbox:?}: +{:.1} -{:.1} mm3",
                 stats.added as f64 * volume,
@@ -143,7 +150,7 @@ pub fn run(store: &Store, options: &Options) -> Result<Value> {
             &branch,
             head,
             &parent,
-            "refine",
+            COMMAND,
             &name,
             &values,
             Some(bbox),
@@ -177,8 +184,8 @@ pub fn run(store: &Store, options: &Options) -> Result<Value> {
         &candidate,
         &stats,
         Some(bbox),
-        "refine",
-        json!({ "box": bbox, "bone": options.bone, "empty": options.empty }),
+        COMMAND,
+        json!({ "box": bbox }),
         summary,
         metrics,
         &edit,
@@ -264,8 +271,9 @@ impl Signals {
             .map(|i| {
                 let current = if was[i] { 1.0 } else { 0.0 };
                 match seeds.kind[i] {
-                    1 => return (1.0, true),
-                    2 => return (0.0, true),
+                    BONE => return (1.0, true),
+                    EMPTY => return (0.0, true),
+                    KEEP => return (current, true),
                     _ => {}
                 }
                 let depth = depth(i);
@@ -286,58 +294,48 @@ impl Signals {
         let bone = random_walk(&prior, &self.region.image, dims, self.noise);
 
         let mut new = old.clone();
-        let mut added = vec![false; was.len()];
-        new.data
-            .par_iter_mut()
-            .zip(&mut added)
-            .enumerate()
-            .for_each(|(i, (label, added))| {
-                let now = bone[i] > 0.5;
-                if prior[i].1 && seeds.kind[i] == 0 || now == was[i] {
-                    return;
-                }
-                // Existing bone keeps its label. Only voxels that change get a new one.
-                *label = match now {
-                    true if self.solid[i] < UNKNOWN => nearest_label(old, i, &is_solid)
-                        .unwrap_or_else(|| fusion.best(self.region.spot(i), true)),
-                    _ => fusion.best(self.region.spot(i), now),
-                };
-                *added = now;
-            });
-        self.drop_specks(&mut new, old, &added, &was, seeds, spacing);
+        new.data.par_iter_mut().enumerate().for_each(|(i, label)| {
+            let now = bone[i] > 0.5;
+            if now == was[i] {
+                return;
+            }
+            // Existing bone keeps its label. Only voxels that change get a new one.
+            *label = match now {
+                true if self.solid[i] < UNKNOWN => nearest_label(old, i, &is_solid)
+                    .unwrap_or_else(|| fusion.best(self.region.spot(i), true)),
+                _ => fusion.best(self.region.spot(i), now),
+            };
+        });
+        let solid: Vec<bool> = new.data.iter().map(|label| is_solid(*label)).collect();
+        self.drop_specks(&mut new, fusion, &solid, seeds, spacing);
         new
     }
 
-    /// Takes back new bone that touches no old bone and is too small to be real.
+    /// Removes loose pieces that are too small to be real: new specks, and crumbs of old bone
+    /// that lost their connection.
     fn drop_specks(
         &self,
         new: &mut RoiVolume,
-        old: &RoiVolume,
-        added: &[bool],
-        was: &[bool],
+        fusion: &Fusion,
+        bone: &[bool],
         seeds: &Seeds,
         spacing: [f64; 3],
     ) {
-        let bone: Vec<bool> = was
-            .iter()
-            .zip(added)
-            .zip(new.data.iter().zip(&old.data))
-            .map(|((was, added), (new, old))| *added || *was && new == old)
-            .collect();
-        let (pieces, sizes) =
-            maskctl::math::topology::connected_components_3d(&bone, self.region.dims, true);
-        let mut keep: Vec<bool> = sizes
-            .iter()
-            .map(|size| *size as f64 * spacing.iter().product::<f64>() >= MIN_PIECE_MM3)
-            .collect();
-        for (i, piece) in pieces.iter().enumerate() {
-            if *piece > 0 && (was[i] || seeds.kind[i] == 1) {
+        let dims = self.region.dims;
+        let (pieces, sizes) = connected_components_3d(bone, dims, true);
+        let least = MIN_PIECE_MM3 / spacing.iter().product::<f64>();
+        let mut keep: Vec<bool> = sizes.iter().map(|size| *size as f64 >= least).collect();
+        for (i, piece) in pieces.iter().enumerate().filter(|(_, piece)| **piece > 0) {
+            // A piece at the border may go on outside.
+            let p = [i % dims[0], i / dims[0] % dims[1], i / (dims[0] * dims[1])];
+            let border = (0..3).any(|a| p[a] == 0 || p[a] + 1 == dims[a]);
+            if border || matches!(seeds.kind[i], BONE | KEEP) {
                 keep[*piece as usize - 1] = true;
             }
         }
         for (i, piece) in pieces.iter().enumerate() {
-            if added[i] && !keep[*piece as usize - 1] {
-                new.data[i] = old.data[i];
+            if *piece > 0 && !keep[*piece as usize - 1] {
+                new.data[i] = fusion.best(self.region.spot(i), false);
             }
         }
     }
@@ -364,46 +362,99 @@ fn nearest_label(labels: &RoiVolume, voxel: usize, solid: &dyn Fn(u16) -> bool) 
     best.map(|(_, label)| label)
 }
 
-/// What the agent has decided.
+const BONE: u8 = 1;
+const EMPTY: u8 = 2;
+const KEEP: u8 = 3;
+
+/// What has been decided about single voxels, by drawing lines or by editing.
 struct Seeds {
-    /// 1 bone, 2 not bone, 0 undecided.
+    bbox: VoxelBox,
+    dims: [usize; 3],
+    /// `BONE`, `EMPTY`, `KEEP` for voxels that stay as they are, or 0.
     kind: Vec<u8>,
-    /// Influence on similar voxels nearby, from -1 to 1.
+    /// Influence of lines on similar voxels nearby, from -1 to 1.
     pull: Vec<f32>,
 }
 
 impl Seeds {
-    fn new(bone: &[Line], empty: &[Line], signals: &Signals, spacing: [f64; 3]) -> Self {
-        let region = &signals.region;
-        let [nx, ny, nz] = region.dims;
-        let mut seeds = Self {
-            kind: vec![0; region.image.len()],
-            pull: vec![0.0; region.image.len()],
-        };
-        let mut points = Vec::new();
-        for (lines, value) in [(bone, 1), (empty, 2)] {
-            for line in lines {
-                let ends = line.windows(2).map(|pair| (pair[0], pair[1]));
-                let single = line.first().map(|p| (*p, *p)).into_iter();
-                for (from, to) in single.chain(ends) {
-                    let far = (0..3).map(|a| from[a].abs_diff(to[a])).max().unwrap_or(0);
-                    for step in 0..=far {
-                        let t = f64::from(step) / f64::from(far.max(1));
-                        let p: [usize; 3] = std::array::from_fn(|a| {
-                            let v =
-                                f64::from(from[a]) + (f64::from(to[a]) - f64::from(from[a])) * t;
-                            v.round() as usize - region.bbox.min[a] as usize
-                        });
-                        points.push((p, value));
+    fn new(bbox: VoxelBox) -> Self {
+        let dims = bbox.size().map(|d| d as usize);
+        let count = dims.iter().product();
+        Self {
+            bbox,
+            dims,
+            kind: vec![0; count],
+            pull: vec![0.0; count],
+        }
+    }
+
+    /// Repeats the decisions of all earlier revisions: lines of earlier calls still count, and
+    /// voxels that other commands changed stay. The latest decision wins.
+    fn from_history(ws: &Workspace, head: u64, region: &Region) -> Result<Self> {
+        let mut seeds = Self::new(region.bbox);
+        let mut revisions = ws.primary_ancestors(head)?;
+        revisions.reverse();
+        for pair in revisions.windows(2) {
+            let meta = ws.meta(pair[1])?;
+            let touched = meta.changed_bbox.and_then(|b| b.intersect(region.bbox));
+            if meta.command == COMMAND {
+                let lines = |name: &str| -> Vec<Line> {
+                    serde_json::from_value(meta.result[name].clone()).unwrap_or_default()
+                };
+                seeds.draw(&lines("bone"), BONE);
+                seeds.draw(&lines("empty"), EMPTY);
+            } else if touched.is_some() {
+                let load = |rev| ws.manifest(rev)?.load_roi(&ws.objects_dir(), region.bbox);
+                let (before, after) = (load(pair[0])?, load(pair[1])?);
+                for (kind, (a, b)) in seeds
+                    .kind
+                    .iter_mut()
+                    .zip(before.data.iter().zip(&after.data))
+                {
+                    if a != b {
+                        *kind = KEEP;
                     }
                 }
             }
         }
+        Ok(seeds)
+    }
+
+    fn draw(&mut self, lines: &[Line], value: u8) {
+        for line in lines {
+            let ends = line.windows(2).map(|pair| (pair[0], pair[1]));
+            let single = line.first().map(|p| (*p, *p)).into_iter();
+            for (from, to) in single.chain(ends) {
+                let far = (0..3).map(|a| from[a].abs_diff(to[a])).max().unwrap_or(0);
+                for step in 0..=far {
+                    let t = f64::from(step) / f64::from(far.max(1));
+                    let p: [u32; 3] = std::array::from_fn(|a| {
+                        (f64::from(from[a]) + (f64::from(to[a]) - f64::from(from[a])) * t).round()
+                            as u32
+                    });
+                    // Older lines may reach out of the region.
+                    if self.bbox.contains(p) {
+                        let l: [usize; 3] =
+                            std::array::from_fn(|a| (p[a] - self.bbox.min[a]) as usize);
+                        self.kind[l[0] + self.dims[0] * (l[1] + self.dims[1] * l[2])] = value;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lets the lines count for similar voxels nearby.
+    fn spread(&mut self, signals: &Signals, spacing: [f64; 3]) {
+        let [nx, ny, nz] = self.dims;
+        let image = &signals.region.image;
         let reach = spacing.map(|s| (2.0 * SEED_MM / s).ceil() as i64);
-        for (p, value) in points {
-            let center = p[0] + nx * (p[1] + ny * p[2]);
-            seeds.kind[center] = value;
-            let sign = if value == 1 { 1.0 } else { -1.0 };
+        for center in 0..self.kind.len() {
+            let sign = match self.kind[center] {
+                BONE => 1.0,
+                EMPTY => -1.0,
+                _ => continue,
+            };
+            let p = [center % nx, center / nx % ny, center / (nx * ny)];
             for z in -reach[2]..=reach[2] {
                 for y in -reach[1]..=reach[1] {
                     for x in -reach[0]..=reach[0] {
@@ -417,17 +468,15 @@ impl Seeds {
                             .zip(spacing)
                             .map(|(v, s)| (*v as f64 * s / SEED_MM).powi(2))
                             .sum::<f64>();
-                        let other =
-                            (region.image[i] - region.image[center]) / (4.0 * signals.noise);
+                        let other = (image[i] - image[center]) / (4.0 * signals.noise);
                         let pull = (-away as f32 - other * other).exp();
-                        if pull > seeds.pull[i].abs() {
-                            seeds.pull[i] = sign * pull;
+                        if pull > self.pull[i].abs() {
+                            self.pull[i] = sign * pull;
                         }
                     }
                 }
             }
         }
-        seeds
     }
 }
 

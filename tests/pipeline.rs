@@ -287,6 +287,50 @@ fn partial_scans_become_one_complete_head() {
     let plate = new.data.iter().filter(|label| **label == SKULL).count() as f64;
     let area = plate * grid.voxel_volume_mm3();
     assert!(area > 200.0, "only {area} mm3 of the plate was found");
+
+    // Later calls keep the drawn line and what other commands have changed.
+    let id = preview["preview_id"].as_str().unwrap();
+    maskctl::api::commit_preview_cmd(&ws, "main", id, false).unwrap();
+    let head = ws.manifest(1).unwrap();
+    let outside = center.map(|v| v + 5);
+    let spot = VoxelBox {
+        min: outside,
+        max: outside,
+    };
+    let mut edit = head.load_roi(&ws.objects_dir(), spot).unwrap();
+    let by_hand = if edit.data[0] == SKULL { 0 } else { SKULL };
+    edit.data[0] = by_hand;
+    let (edited, stats) = head.apply_roi(&ws.objects_dir(), &edit).unwrap();
+    ws.commit_manifest(
+        "main",
+        1,
+        &[],
+        &edited,
+        &stats,
+        "sculpt",
+        json!({}),
+        String::new(),
+        json!({}),
+    )
+    .unwrap();
+    let options = refine::Options {
+        bone: &[],
+        weights: refine::Weights {
+            wall: 0.0,
+            ..options.weights
+        },
+        ..options
+    };
+    let preview = refine::run(&store, &options).unwrap();
+    let (_, new) = ws
+        .load_preview(preview["preview_id"].as_str().unwrap())
+        .unwrap();
+    let label = |p: [u32; 3]| {
+        let one = VoxelBox { min: p, max: p };
+        new.load_roi(&ws.objects_dir(), one).unwrap().data[0]
+    };
+    assert_eq!(label(center), SKULL);
+    assert_eq!(label(outside), by_hand);
 }
 
 #[test]
