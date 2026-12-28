@@ -1,0 +1,12 @@
+/target
+.segwork/
+.maskwork/
+*.nii
+*.nii.gz
+*.nrrd
+*.mha
+*.npy
+*.dcm
+*.zip
+*.png
+__pycache__/

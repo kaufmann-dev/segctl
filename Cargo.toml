@@ -1,0 +1,43 @@
+[package]
+name = "segctl"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Turns medical scans into a first labelmap, for AI agents: TotalSegmentator, merging of several scans, and local corrections"
+repository = "https://github.com/kaufmann-dev/segctl"
+authors = ["David Kaufmann"]
+
+[dependencies]
+blake3 = "1.8"
+bytemuck = "1.25"
+clap = { version = "4.5", features = ["derive", "env"] }
+codecsls = "0.1.0"
+dicom-core = "0.10.1"
+dicom-dictionary-std = "0.10.1"
+dicom-encoding = { version = "0.10.1", default-features = false }
+dicom-object = "0.10.1"
+dicom-pixeldata = { version = "0.10.1", default-features = false, features = ["native", "rayon"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+glam = { version = "0.29", features = ["serde"] }
+jpeg2000-decoder = "0.3.2"
+maskctl = { git = "https://github.com/kaufmann-dev/maskctl" }
+png = "0.17"
+rayon = "1.12"
+rustfft = "6"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.19"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[lints.rust]
+unsafe_code = "forbid"
