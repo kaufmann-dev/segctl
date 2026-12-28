@@ -6,13 +6,14 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand};
-use maskctl::error::EXIT_OK;
+use maskctl::{error::EXIT_OK, geometry::VoxelBox};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    Error, Result, align, build, dicom,
+    Error, Result, align, build, compare, dicom,
     engine::Engine,
     model::{self, Preset},
+    refine,
     store::{DEFAULT_DIR, ScanMeta, Store, check_name},
     volume::{Volume, write_nifti},
 };
@@ -67,6 +68,55 @@ enum Command {
         /// Replace an existing workspace and its history
         #[arg(long)]
         force: bool,
+    },
+    /// Recompute the bone in one box from scans and models, as maskctl previews
+    Refine {
+        #[arg(long = "box", num_args = 6, required = true, value_names = ["X0", "Y0", "Z0", "X1", "Y1", "Z1"])]
+        bbox: Vec<u32>,
+        /// Trust in the model
+        #[arg(long, default_value_t = 1.0)]
+        model: f64,
+        /// How strongly the border follows edges in the scan
+        #[arg(long, default_value_t = 1.0)]
+        edge: f64,
+        /// Add thin walls that the scan shows
+        #[arg(long, default_value_t = 0.0)]
+        wall: f64,
+        /// Remove bone that lies in air
+        #[arg(long, default_value_t = 0.0)]
+        air: f64,
+        /// More (positive) or less (negative) bone everywhere
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        bias: f64,
+        /// Try up to 6 values of one weight side by side
+        #[arg(long, value_name = "WEIGHT=A,B,C")]
+        sweep: Option<String>,
+        /// A point or line that is bone: X,Y,Z or X,Y,Z:X,Y,Z:...
+        #[arg(long, value_name = "LINE", value_parser = line)]
+        bone: Vec<refine::Line>,
+        /// A point or line that is not bone
+        #[arg(long, value_name = "LINE", value_parser = line)]
+        empty: Vec<refine::Line>,
+        /// Show slices along this voxel axis instead of a 3D view
+        #[arg(long, value_parser = ["x", "y", "z"])]
+        slice: Option<String>,
+        /// Folder of the maskctl workspace
+        #[arg(long, default_value = ".maskwork")]
+        out: PathBuf,
+        #[arg(short, long)]
+        branch: Option<String>,
+    },
+    /// Measure a labelmap against a finished one on the same grid
+    Compare {
+        reference: PathBuf,
+        /// Folder of the maskctl workspace
+        #[arg(long, default_value = ".maskwork")]
+        out: PathBuf,
+        #[arg(short, long)]
+        branch: Option<String>,
+        /// Only this voxel box
+        #[arg(long = "box", num_args = 6, value_names = ["X0", "Y0", "Z0", "X1", "Y1", "Z1"])]
+        bbox: Vec<u32>,
     },
 }
 
@@ -179,6 +229,44 @@ fn dispatch(cli: Cli) -> Result<Value> {
         Command::Engine(command) => engine(command),
         Command::Scan(command) => scan(root, command),
         Command::Align { primary } => align::run(&Store::open(root)?, &primary),
+        Command::Refine {
+            bbox,
+            model,
+            edge,
+            wall,
+            air,
+            bias,
+            sweep,
+            bone,
+            empty,
+            slice,
+            out,
+            branch,
+        } => refine::run(
+            &Store::open(root)?,
+            &refine::Options {
+                workspace: &out,
+                branch: branch.as_deref(),
+                bbox: voxel_box(&bbox)?.ok_or_else(|| Error::usage("--box needs 6 numbers"))?,
+                weights: refine::Weights {
+                    model,
+                    edge,
+                    wall,
+                    air,
+                    bias,
+                },
+                sweep: sweep.as_deref(),
+                bone: &bone,
+                empty: &empty,
+                slice_axis: slice.and_then(|axis| ["x", "y", "z"].iter().position(|a| *a == axis)),
+            },
+        ),
+        Command::Compare {
+            reference,
+            out,
+            branch,
+            bbox,
+        } => compare::run(&out, branch.as_deref(), &reference, voxel_box(&bbox)?),
         Command::Build {
             spacing,
             like,
@@ -292,4 +380,31 @@ fn summary(scan: &ScanMeta) -> Value {
         "recording": scan.recording,
         "missing_voxels": scan.missing_voxels,
     })
+}
+
+/// The box of a `--box X0 Y0 Z0 X1 Y1 Z1` argument.
+fn voxel_box(values: &[u32]) -> Result<Option<VoxelBox>> {
+    match *values {
+        [x0, y0, z0, x1, y1, z1] => VoxelBox::new([x0, y0, z0], [x1, y1, z1]).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// Reads `X,Y,Z:X,Y,Z:...`.
+fn line(text: &str) -> std::result::Result<Vec<[u32; 3]>, String> {
+    text.split(':')
+        .map(|point| {
+            let numbers: Vec<u32> = point
+                .split(',')
+                .map(|v| {
+                    v.trim()
+                        .parse()
+                        .map_err(|_| format!("{v:?} is not a voxel index"))
+                })
+                .collect::<std::result::Result<_, _>>()?;
+            numbers
+                .try_into()
+                .map_err(|_| format!("{point:?} needs three numbers"))
+        })
+        .collect()
 }

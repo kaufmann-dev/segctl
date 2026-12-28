@@ -113,6 +113,8 @@ pub struct Spot {
     pub odds: Vec<f32>,
     /// Two scans clearly show something different.
     pub conflict: bool,
+    /// Log-odds of a single scan, kept to avoid allocating per voxel.
+    own: Vec<f32>,
 }
 
 /// Everything known about a box of the target grid. Values are ordered x fastest.
@@ -121,16 +123,23 @@ pub struct Region {
     pub dims: [usize; 3],
     /// `NaN` where no scan has data.
     pub image: Vec<f32>,
-    /// Log-odds per structure.
-    pub odds: Vec<Vec<f32>>,
     pub conflict: Vec<bool>,
+    /// Log-odds, all structures of a voxel next to each other.
+    odds: Vec<f32>,
+}
+
+impl Region {
+    /// Log-odds of all structures at a voxel.
+    pub fn spot(&self, voxel: usize) -> &[f32] {
+        let count = self.odds.len() / self.image.len();
+        &self.odds[voxel * count..(voxel + 1) * count]
+    }
 }
 
 pub struct Fusion {
     pub grid: VolumeGeometry,
     pub structures: Vec<Structure>,
     sources: Vec<Source>,
-    combine: bool,
 }
 
 fn smoothstep(t: f64) -> f64 {
@@ -192,7 +201,6 @@ impl Fusion {
             grid,
             structures,
             sources,
-            combine: std::env::var("SEGCTL_MERGE").is_ok_and(|v| v == "b"),
         })
     }
 
@@ -220,10 +228,9 @@ impl Fusion {
         spot.conflict = false;
         spot.odds.clear();
         spot.odds.resize(count, -8.0);
-        let mut total = 0.0f32;
-        let mut rest = 1.0f32;
-        let mut hu_sum = 0.0;
-        let mut primary_solid = None;
+        let (mut hu_sum, mut hu_total, mut total) = (0.0f32, 0.0f32, 0.0f32);
+        // Solid log-odds and edge weight of the first scan that shows this place.
+        let mut first: Option<(f32, f32)> = None;
         for source in &self.sources {
             let q = source.warp.apply(p);
             let Some((hu, border)) = source.hu(q) else {
@@ -231,42 +238,46 @@ impl Fusion {
             };
             let edge = (smoothstep(border / BLEND_MM) as f32).max(1e-3);
             let v = source.evidence.grid.world_to_voxel_vec(q);
-            let own = |i: usize| match source.classes[i] {
-                Some(class) => source.evidence.classes[class].log_odds(v),
-                None => -8.0,
-            };
-            let mut odds = [-8.0f32; 64];
-            let mut solid = -8.0f32;
-            for (i, structure) in self.structures.iter().enumerate().take(64) {
-                odds[i] = own(i);
-                if structure.solid {
-                    solid = solid.max(odds[i]);
-                }
-            }
-            let mut weight = if self.combine { edge } else { rest * edge };
-            match primary_solid {
-                None => primary_solid = Some(solid),
-                Some(primary) => {
+            spot.own.clear();
+            spot.own
+                .extend(source.classes.iter().map(|class| match class {
+                    Some(class) => source.evidence.classes[*class].log_odds(v),
+                    None => -8.0,
+                }));
+            let solid = self
+                .structures
+                .iter()
+                .zip(&spot.own)
+                .filter(|(structure, _)| structure.solid)
+                .fold(-8.0f32, |most, (_, odds)| most.max(*odds));
+            let mut hu_weight = edge;
+            let mut weight = edge;
+            match first {
+                None => first = Some((solid, edge)),
+                Some((primary, primary_edge)) => {
                     if solid.min(primary) < -SURE && solid.max(primary) > SURE {
                         spot.conflict = true;
                     }
-                    if self.combine {
-                        // Where the scans clearly disagree, the primary one wins.
-                        let gap = f64::from((solid - primary).abs());
-                        weight *= 1.0 - 0.999 * smoothstep((gap - 4.0) / 4.0) as f32;
+                    // Where the scans clearly disagree, the first one wins.
+                    let gap = f64::from((solid - primary).abs());
+                    hu_weight *= 1.0 - 0.999 * smoothstep((gap - 4.0) / 4.0) as f32;
+                    weight = hu_weight;
+                    if solid < primary {
+                        // The models lose thin bone more often than they invent any. So another
+                        // scan may add bone, but only takes some away where the first one ends.
+                        weight *= 1.0 - 0.999 * primary_edge;
                     }
                 }
             }
-            rest -= rest * edge;
-            total += weight;
-            hu_sum += weight * hu;
-            for i in 0..count.min(64) {
-                let before = if total == weight { 0.0 } else { spot.odds[i] };
-                spot.odds[i] = before + weight * odds[i];
+            hu_sum += hu_weight * hu;
+            hu_total += hu_weight;
+            for (sum, own) in spot.odds.iter_mut().zip(&spot.own) {
+                *sum = if total == 0.0 { 0.0 } else { *sum } + weight * own;
             }
+            total += weight;
         }
         if total > 0.0 {
-            spot.hu = Some(hu_sum / total);
+            spot.hu = Some(hu_sum / hu_total);
             for value in &mut spot.odds {
                 *value /= total;
             }
@@ -288,30 +299,65 @@ impl Fusion {
         if most * BIAS.exp() > nothing { best } else { 0 }
     }
 
+    /// The most likely bone, or the most likely thing that is not bone (0 for nothing).
+    pub fn best(&self, odds: &[f32], solid: bool) -> u16 {
+        let best = self
+            .structures
+            .iter()
+            .zip(odds)
+            .filter(|(structure, _)| structure.solid == solid)
+            .max_by(|a, b| a.1.total_cmp(b.1));
+        match best {
+            Some((structure, odds)) if solid || *odds > 0.0 => structure.id,
+            _ => 0,
+        }
+    }
+
+    /// Log-odds that a place is bone of any kind. Positive exactly where `label` gives bone, as
+    /// long as no air space competes.
+    pub fn bone(&self, odds: &[f32]) -> f32 {
+        let chance: f32 = self
+            .structures
+            .iter()
+            .zip(odds)
+            .filter(|(structure, _)| structure.solid)
+            .map(|(_, odds)| 1.0 / (1.0 + (-odds).exp()))
+            .sum();
+        let chance = chance.clamp(3e-4, 1.0 - 3e-4);
+        (chance / (1.0 - chance)).ln() + BIAS
+    }
+
     /// Everything known about one box.
     pub fn region(&self, bbox: VoxelBox) -> Region {
         let dims = bbox.size().map(|d| d as usize);
-        let count = dims.iter().product::<usize>();
-        let spots: Vec<Spot> = (0..count)
-            .into_par_iter()
-            .map(|i| {
-                let v = [i % dims[0], i / dims[0] % dims[1], i / (dims[0] * dims[1])];
-                let v = DVec3::from_array(std::array::from_fn(|a| {
-                    f64::from(bbox.min[a]) + v[a] as f64
-                }));
+        let [nx, ny, nz] = dims;
+        let count = self.structures.len();
+        let mut image = vec![f32::NAN; nx * ny * nz];
+        let mut conflict = vec![false; image.len()];
+        let mut odds = vec![0f32; image.len() * count];
+        image
+            .par_chunks_mut(nx)
+            .zip(conflict.par_chunks_mut(nx))
+            .zip(odds.par_chunks_mut(nx * count))
+            .enumerate()
+            .for_each(|(row, ((image, conflict), odds))| {
                 let mut spot = Spot::default();
-                self.spot(v, &mut spot);
-                spot
-            })
-            .collect();
+                let low = bbox.min.map(f64::from);
+                let y = low[1] + (row % ny) as f64;
+                let z = low[2] + (row / ny) as f64;
+                for x in 0..nx {
+                    self.spot(DVec3::new(low[0] + x as f64, y, z), &mut spot);
+                    image[x] = spot.hu.unwrap_or(f32::NAN);
+                    conflict[x] = spot.conflict;
+                    odds[x * count..(x + 1) * count].copy_from_slice(&spot.odds);
+                }
+            });
         Region {
             bbox,
             dims,
-            image: spots.par_iter().map(|s| s.hu.unwrap_or(f32::NAN)).collect(),
-            odds: (0..self.structures.len())
-                .map(|i| spots.par_iter().map(|s| s.odds[i]).collect())
-                .collect(),
-            conflict: spots.par_iter().map(|s| s.conflict).collect(),
+            image,
+            conflict,
+            odds,
         }
     }
 }
