@@ -14,23 +14,37 @@ import sys
 from pathlib import Path
 
 import numpy as np
-import requests
 import torch
 import torch.nn.functional as F
 
-from totalsegmentator.config import get_weights_dir, setup_nnunet
+# The newest version of TotalSegmentator that segctl was tested with.
+TESTED = "2.18.0"
 
-setup_nnunet()
+# These are internals of TotalSegmentator and nnU-Net, which any update may change.
+try:
+    from totalsegmentator.config import get_weights_dir, setup_nnunet
 
-from nnunetv2.inference.sliding_window_prediction import (  # noqa: E402
-    compute_gaussian,
-    compute_steps_for_sliding_window,
-)
-from totalsegmentator import map_to_binary as maps  # noqa: E402
-from totalsegmentator.libs import download_pretrained_weights  # noqa: E402
-from totalsegmentator.map_tasks_config import TASK_CONFIGS, TASK_ID_WEIGHTS_CONFIGS  # noqa: E402
-from totalsegmentator.nnunet import nnUNetPredictor  # noqa: E402
-from totalsegmentator.python_api import get_task_config  # noqa: E402
+    setup_nnunet()
+
+    from nnunetv2.inference.sliding_window_prediction import (
+        compute_gaussian,
+        compute_steps_for_sliding_window,
+    )
+    from totalsegmentator import map_to_binary as maps
+    from totalsegmentator.libs import download_pretrained_weights
+    from totalsegmentator.map_tasks_config import TASK_CONFIGS, TASK_ID_WEIGHTS_CONFIGS
+    from totalsegmentator.nnunet import nnUNetPredictor
+    from totalsegmentator.python_api import get_task_config
+
+    PARTS = [
+        (maps.map_taskid_to_partname_ct, maps.class_map_5_parts),
+        (maps.map_taskid_to_partname_ct_v3, maps.class_map_5_parts_total_v3),
+        (maps.map_taskid_to_partname_mr, maps.class_map_parts_mr),
+        (maps.map_taskid_to_partname_headneck_muscles, maps.class_map_parts_headneck_muscles),
+    ]
+except (ImportError, AttributeError) as error:
+    installed = importlib.metadata.version("totalsegmentator")
+    raise SystemExit(f"segctl does not fit TotalSegmentator {installed}, it was tested with {TESTED}: {error}")
 
 # Log-odds are stored in 8 bits over this range. Must match `LOG_ODDS_RANGE` in src/evidence.rs.
 LOG_ODDS_RANGE = 8.0
@@ -38,13 +52,6 @@ LOG_ODDS_RANGE = 8.0
 ABSENT = -6.0
 # A block without a single value above this holds only air.
 AIR_HU = -400.0
-
-PARTS = [
-    (maps.map_taskid_to_partname_ct, maps.class_map_5_parts),
-    (maps.map_taskid_to_partname_ct_v3, maps.class_map_5_parts_total_v3),
-    (maps.map_taskid_to_partname_mr, maps.class_map_parts_mr),
-    (maps.map_taskid_to_partname_headneck_muscles, maps.class_map_parts_headneck_muscles),
-]
 
 
 def log(message):
@@ -94,32 +101,13 @@ def describe(name):
     }
 
 
-def fetch(names):
-    for name in names:
-        for model in describe(name)["models"]:
-            if not model["installed"]:
-                log(f"downloading weights {model['task_id']} for {name}")
-                with contextlib.redirect_stdout(sys.stderr):
-                    download_pretrained_weights(model["task_id"])
-    return {"tasks": [describe(name) for name in names]}
-
-
-def newest():
-    """What TotalSegmentator has published, compared with what this version uses."""
-    api = "https://api.github.com/repos/wasserth/TotalSegmentator"
-    used = {info["foldername"] for info in TASK_ID_WEIGHTS_CONFIGS.values()}
-    published = {
-        asset["name"].removesuffix(".zip"): release["published_at"][:10]
-        for release in requests.get(f"{api}/releases?per_page=100", timeout=30).json()
-        for asset in release["assets"]
-        if asset["name"].startswith("Dataset")
-    }
-    unused = sorted((date, name) for name, date in published.items() if name not in used)
-    return {
-        "commit": requests.get(f"{api}/commits/master", timeout=30).json()["sha"][:12],
-        "release": requests.get("https://pypi.org/pypi/TotalSegmentator/json", timeout=30).json()["info"]["version"],
-        "unused_weights": [{"name": name, "published": date} for date, name in unused[-10:]],
-    }
+def fetch(name):
+    for model in describe(name)["models"]:
+        if not model["installed"]:
+            log(f"downloading weights {model['task_id']} for {name}")
+            with contextlib.redirect_stdout(sys.stderr):
+                download_pretrained_weights(model["task_id"])
+    return describe(name)
 
 
 def checksum(path):
@@ -257,14 +245,10 @@ def predict(request):
 
 def main():
     command, *rest = sys.argv[1:]
-    if command == "tasks":
-        result = {"tasks": [name for name in TASK_CONFIGS if not name.endswith("_test")]}
-    elif command == "describe":
-        result = {"tasks": [describe(name) for name in rest]}
+    if command == "describe":
+        result = describe(rest[0])
     elif command == "fetch":
-        result = fetch(rest)
-    elif command == "newest":
-        result = newest()
+        result = fetch(rest[0])
     elif command == "predict":
         result = predict(json.loads(Path(rest[0]).read_text()))
     elif command == "version":

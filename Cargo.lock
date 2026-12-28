@@ -1652,7 +1652,6 @@ checksum = "3944826ff8fa8093089aba3acb4ef44b9446a99a16f3bf4e74af3f77d340ab7d"
 name = "segctl"
 version = "0.1.0"
 dependencies = [
- "blake3",
  "bytemuck",
  "clap",
  "codecsls",

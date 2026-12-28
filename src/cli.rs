@@ -40,9 +40,6 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Manage TotalSegmentator and its weights
-    #[command(subcommand)]
-    Engine(EngineCommand),
     /// Import and convert scans
     #[command(subcommand)]
     Scan(ScanCommand),
@@ -130,16 +127,6 @@ enum Command {
         #[arg(long = "box", num_args = 6, value_names = ["X0", "Y0", "Z0", "X1", "Y1", "Z1"])]
         bbox: Vec<u32>,
     },
-}
-
-#[derive(Subcommand)]
-enum EngineCommand {
-    /// Install the engine and the weights of a preset
-    Install(TaskChoice),
-    /// Show the installed versions
-    Status,
-    /// Move to the newest TotalSegmentator and report what changed
-    Update,
 }
 
 #[derive(Subcommand)]
@@ -238,7 +225,6 @@ fn print(text: &str) {
 fn dispatch(cli: Cli) -> Result<Value> {
     let root = cli.workspace.as_path();
     match cli.command {
-        Command::Engine(command) => engine(command),
         Command::Scan(command) => scan(root, command),
         Command::Align { primary } => align::run(&Store::open(root)?, &primary),
         Command::Survey {
@@ -322,19 +308,6 @@ fn dispatch(cli: Cli) -> Result<Value> {
                 again,
             )
         }
-    }
-}
-
-fn engine(command: EngineCommand) -> Result<Value> {
-    match command {
-        EngineCommand::Install(tasks) => {
-            let engine = Engine::install()?;
-            let names = tasks.names();
-            engine.fetch(&names.iter().map(String::as_str).collect::<Vec<_>>())?;
-            engine.status()
-        }
-        EngineCommand::Status => Engine::open()?.status(),
-        EngineCommand::Update => Engine::open()?.update(),
     }
 }
 

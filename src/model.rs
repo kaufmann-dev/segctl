@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Error, Result,
-    engine::{Engine, Task, provenance},
+    engine::{Engine, Task},
     evidence::{self, ModelMeta, Part, result_file},
     store::Store,
     volume::Volume,
@@ -49,7 +49,7 @@ pub fn run(
     let mut runner = Runner {
         store,
         engine,
-        provenance: provenance(engine)?,
+        provenance: engine.version()?,
         tasks: HashMap::new(),
     };
     let mut results = Vec::new();
@@ -72,7 +72,7 @@ pub fn run(
             results.push(entry);
         }
     }
-    Ok(json!({ "results": results }))
+    Ok(json!({ "engine": runner.provenance, "results": results }))
 }
 
 fn found(meta: &ModelMeta) -> Vec<&str> {
@@ -113,9 +113,8 @@ impl Runner<'_> {
             )));
         }
         if task.models.iter().any(|model| !model.installed) {
-            return Err(Error::usage(format!(
-                "the weights of {name} are missing (run `segctl engine install --task {name}`)"
-            )));
+            let complete = self.engine.fetch(name)?;
+            self.tasks.insert(name.into(), complete);
         }
         let started = Instant::now();
         let axes = model_axes(&volume.geometry);

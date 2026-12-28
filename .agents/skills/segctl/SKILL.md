@@ -22,14 +22,16 @@ viewing, committing, undoing, checking and exporting, use the `maskctl` skill.
 ## From Scans to a Labelmap
 
 ```bash
-segctl engine install --json                       # once; downloads several GB
 segctl scan add ct_a.zip --name a --json
 segctl scan add ct_b.zip --name b --json
 segctl model run --json                            # minutes per scan, run it in the background
+                                                   # downloads missing weights the first time
 segctl align --primary a --json                    # only with several scans
 segctl build --json
 ```
 
+- **TotalSegmentator:** `model run` uses the installed `TotalSegmentator` command. If it is missing or its
+  version does not fit, tell the user. Do not install or update it yourself, other programs may use it.
 - **Main scan:** `--primary` sets the position of everything, also of movable parts such as the jaw. Take
   the scan whose position and quality should win. Another scan adds what the main scan does not show, and
   thin bone it shows better. It never removes bone inside the main scan.

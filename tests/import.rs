@@ -62,7 +62,10 @@ fn slice(folder: &Path, number: usize, position: [f64; 3], orientation: &str) {
 fn segctl(folder: &Path, arguments: &[&str]) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_segctl"))
         .current_dir(folder)
-        .env("SEGCTL_HOME", folder.join("home"))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", folder.join("bin").display()),
+        )
         .args(arguments)
         .arg("--json")
         .output()
@@ -117,18 +120,28 @@ fn a_model_runs_once_and_its_result_is_kept() {
             "1\\0\\0\\0\\1\\0",
         );
     }
-    // Stands in for the Python engine: one class in one voxel, and a count of the runs.
-    let engine = folder.path().join("home/engine/test");
-    fs::create_dir_all(engine.join(".venv/bin")).unwrap();
-    fs::write(engine.join("../active"), "test").unwrap();
-    fs::write(engine.join("pyproject.toml"), "rev = \"abc\"").unwrap();
-    let program = engine.join(".venv/bin/python");
+    segctl(folder.path(), &["scan", "add", "series", "--name", "ct"]);
+    let answer = segctl(folder.path(), &["model", "run", "--preset", "body"]);
+    assert_eq!(answer["error"]["code"], "not_found", "{answer}");
+
+    // Stands in for TotalSegmentator: one class in one voxel, and a list of what was done.
+    let bin = folder.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let program = bin.join("python");
+    let command = format!("#!{}\nimport sys\n", program.display());
+    fs::write(bin.join("TotalSegmentator"), command).unwrap();
     let script = r#"#!/bin/sh
-case "$3" in
+task() {
+  echo '{"task":"total_v3","spacing":[1.5,1.5,1.5],"crop":[],"crop_task":"","crop_margin_mm":[0,0,0],"needs_license":false,"mr":false,"models":[{"task_id":1,"folder":"f","trainer":"t","plans":"p","configuration":"c","folds":null,"installed":'$1',"classes":[{"channel":1,"id":4,"name":"sacrum"}]}]}'
+}
+case "$4" in
 version) echo '{"torch":"0"}' ;;
-describe) echo '{"tasks":[{"task":"total_v3","spacing":[1.5,1.5,1.5],"crop":[],"crop_task":"","crop_margin_mm":[0,0,0],"needs_license":false,"mr":false,"models":[{"task_id":1,"folder":"f","trainer":"t","plans":"p","configuration":"c","folds":null,"installed":true,"classes":[{"channel":1,"id":4,"name":"sacrum"}]}]}]}' ;;
+describe) task false ;;
+fetch)
+  echo fetch >> "$(dirname "$0")/runs"
+  task true ;;
 predict)
-  output=$(sed 's/.*"output":"\([^"]*\)".*/\1/' "$4")
+  output=$(sed 's/.*"output":"\([^"]*\)".*/\1/' "$5")
   printf '\377' > "$output"
   echo run >> "$(dirname "$0")/runs"
   echo '{"classes":[{"id":4,"name":"sacrum","offset":0,"low":[1,1,1],"size":[1,1,1]}],"weights_sha256":["w"]}' ;;
@@ -137,13 +150,12 @@ esac
     fs::write(&program, script).unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
 
-    segctl(folder.path(), &["scan", "add", "series", "--name", "ct"]);
     for _ in 0..2 {
         let answer = segctl(folder.path(), &["model", "run", "--preset", "body"]);
         assert_eq!(answer["results"][0]["found"][0], "sacrum", "{answer}");
     }
-    let runs = fs::read_to_string(engine.join(".venv/bin/runs")).unwrap();
-    assert_eq!(runs.lines().count(), 1);
+    let runs = fs::read_to_string(bin.join("runs")).unwrap();
+    assert_eq!(runs, "fetch\nrun\n");
     let store = segctl::store::Store::open(&folder.path().join(".segwork")).unwrap();
     let evidence = segctl::evidence::load(&store, "ct", "total_v3").unwrap();
     assert!(evidence.classes[0].at([1, 1, 1]) > 7.9);

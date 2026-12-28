@@ -21,9 +21,12 @@ cargo test --release    # debug builds are far too slow
   checks come from its library; do not build them again here.
 - Python is only allowed in `engine/`. `runner.py` calls the networks directly to keep their probabilities; do
   not replace it with the `TotalSegmentator` command, which returns only final labels.
-- `engine/` is embedded in the binary. Any change to it creates a new engine folder on the next
-  `engine install`. Change `uv.lock` only with `uv lock`.
-- Never store or print patient fields of a DICOM header. Never access the network outside `engine` commands.
+- `runner.py` is embedded in the binary and runs with the Python of the installed `TotalSegmentator` command. It
+  uses internals of TotalSegmentator and nnU-Net. After an update of either, run a model again and compare it
+  with a stored result, then raise `TESTED`.
+- Never install or update TotalSegmentator from `segctl`; other programs use the same installation.
+- Never store or print patient fields of a DICOM header. The only network access is the download of missing
+  weights in `model run`.
 - A change to commands or options also changes `README.md` and the skill.
 
 ## Geometry

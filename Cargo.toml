@@ -8,7 +8,6 @@ repository = "https://github.com/kaufmann-dev/segctl"
 authors = ["David Kaufmann"]
 
 [dependencies]
-blake3 = "1.8"
 bytemuck = "1.25"
 clap = { version = "4.5", features = ["derive", "env"] }
 codecsls = "0.1.0"
