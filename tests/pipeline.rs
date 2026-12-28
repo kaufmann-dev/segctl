@@ -221,11 +221,10 @@ fn partial_scans_become_one_complete_head() {
     let labels = manifest.load_roi(&ws.objects_dir(), whole).unwrap();
     let [nx, ny, nz] = labels.size();
     let (mut wrong, mut bone, mut top, mut bottom) = (0, 0, 0, 0);
-    for i in 0..labels.data.len() {
+    for (i, &label) in labels.data.iter().enumerate() {
         let v = [i % nx, i / nx % ny, i / (nx * ny)].map(|v| v as f64);
         let p = grid.voxel_to_world_vec(v.into());
         let (a, b) = (skull(p), jaw(p));
-        let label = labels.data[i];
         bone += usize::from(a.min(b) < 0.0);
         top += usize::from(label == SKULL && p.z > 55.0);
         bottom += usize::from(label == JAW && p.z < -40.0);
