@@ -1,0 +1,7 @@
+interface:
+  display_name: "segctl"
+  short_description: "Turn medical scans into a first labelmap"
+  default_prompt: "Use $segctl to import these scans, merge them into one labelmap, and correct the doubtful places."
+
+policy:
+  allow_implicit_invocation: true

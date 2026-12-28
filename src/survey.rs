@@ -73,7 +73,7 @@ impl Reason {
     fn sweep(self) -> &'static str {
         match self {
             Self::BoneInAir => "air=0.5,1,1.5",
-            Self::WallNotLabelled => "wall=0.25,0.5,1",
+            Self::WallNotLabelled => "wall=0.5,0.75,1,1.25",
             _ => "bias=-1,0,1",
         }
     }
