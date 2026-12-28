@@ -33,8 +33,15 @@ const FADE_MM: f64 = 2.0;
 const MIN_PIECE_MM3: f64 = 2.0;
 /// A seed also counts for similar voxels up to about this distance.
 const SEED_MM: f64 = 1.5;
-/// Log-odds of the grey-value terms at weight 1.
-const TERM: f64 = 6.0;
+/// Log-odds of clear air at weight 1. This overrules even a model that is sure of bone.
+const AIR: f64 = 9.0;
+/// Log-odds of a clear wall at weight 1. A model that is sure of no bone still wins, because the
+/// lining of air spaces looks like a wall too.
+const WALL: f64 = 6.0;
+/// Log-odds next to a seed.
+const SEED: f64 = 9.0;
+/// Below these log-odds the model does not know which bone a voxel could belong to.
+const UNKNOWN: f32 = -5.0;
 /// Free voxels that the solver needs around the region to judge walls and edges.
 pub const PAD: u32 = 6;
 
@@ -265,10 +272,10 @@ impl Signals {
                 if depth <= 0.0 {
                     return (current, true);
                 }
-                let grey =
-                    (weights.wall as f32) * self.wall[i] - (weights.air as f32) * self.air[i];
                 let odds = weights.model * f64::from(self.solid[i])
-                    + TERM * f64::from(grey + seeds.pull[i])
+                    + weights.wall * WALL * f64::from(self.wall[i])
+                    - weights.air * AIR * f64::from(self.air[i])
+                    + SEED * f64::from(seeds.pull[i])
                     + weights.bias;
                 let chance = 1.0 / (1.0 + (-odds).exp());
                 let t = (depth / FADE_MM).min(1.0);
@@ -290,7 +297,11 @@ impl Signals {
                     return;
                 }
                 // Existing bone keeps its label. Only voxels that change get a new one.
-                *label = fusion.best(self.region.spot(i), now);
+                *label = match now {
+                    true if self.solid[i] < UNKNOWN => nearest_label(old, i, &is_solid)
+                        .unwrap_or_else(|| fusion.best(self.region.spot(i), true)),
+                    _ => fusion.best(self.region.spot(i), now),
+                };
                 *added = now;
             });
         self.drop_specks(&mut new, old, &added, &was, seeds, spacing);
@@ -330,6 +341,27 @@ impl Signals {
             }
         }
     }
+}
+
+/// The label of the closest bone within a few voxels.
+fn nearest_label(labels: &RoiVolume, voxel: usize, solid: &dyn Fn(u16) -> bool) -> Option<u16> {
+    const REACH: i64 = 8;
+    let [nx, ny, nz] = labels.size().map(|d| d as i64);
+    let voxel = voxel as i64;
+    let p = [voxel % nx, voxel / nx % ny, voxel / (nx * ny)];
+    let mut best: Option<(i64, u16)> = None;
+    for z in (p[2] - REACH).max(0)..=(p[2] + REACH).min(nz - 1) {
+        for y in (p[1] - REACH).max(0)..=(p[1] + REACH).min(ny - 1) {
+            for x in (p[0] - REACH).max(0)..=(p[0] + REACH).min(nx - 1) {
+                let label = labels.data[(x + nx * (y + ny * z)) as usize];
+                let far = (x - p[0]).pow(2) + (y - p[1]).pow(2) + (z - p[2]).pow(2);
+                if best.is_none_or(|(least, _)| far < least) && solid(label) {
+                    best = Some((far, label));
+                }
+            }
+        }
+    }
+    best.map(|(_, label)| label)
 }
 
 /// What the agent has decided.
@@ -519,5 +551,21 @@ mod tests {
         let bone = random_walk(&fixed, &[50.0; 1000], [10; 3], 40.0);
         assert_eq!(bone[555], 0.0);
         assert!(bone[554] < bone[0]);
+    }
+
+    #[test]
+    fn unknown_bone_takes_the_label_next_to_it() {
+        let bbox = VoxelBox::full([20, 20, 20]);
+        let mut labels = RoiVolume::empty(bbox);
+        for (x, label) in [(3, 7), (12, 3), (9, 5)] {
+            labels.set_local(x, 10, 10, label);
+        }
+        let voxel = labels.idx(8, 10, 10);
+        // Label 5 is closest, but it is an air space.
+        assert_eq!(
+            nearest_label(&labels, voxel, &|label| label == 3 || label == 7),
+            Some(3)
+        );
+        assert_eq!(nearest_label(&labels, voxel, &|label| label == 9), None);
     }
 }
