@@ -11,8 +11,16 @@ use crate::evidence::Evidence;
 /// bones around them.
 pub fn body_of(label: &str) -> Option<&str> {
     match label {
-        "mandible" | "teeth_lower" => Some("jaw"),
-        "skull" | "teeth_upper" => Some("skull"),
+        "mandible" | "teeth_lower" | "lower_jawbone" => Some("jaw"),
+        "skull" | "teeth_upper" | "upper_jawbone" => Some("skull"),
+        // Single teeth, such as `lower_left_canine_fdi33`. The pulp inside them is no hard tissue.
+        _ if label.contains("_fdi") && !label.contains("_pulp_") => {
+            Some(if label.starts_with("lower_") {
+                "jaw"
+            } else {
+                "skull"
+            })
+        }
         "sacrum" | "hip_left" | "hip_right" => Some("pelvis"),
         "sternum" => Some("chest"),
         _ if label.starts_with("rib_") => Some("chest"),
@@ -212,6 +220,8 @@ mod tests {
         assert_eq!(body_of("vertebrae_C3"), Some("vertebrae_C3"));
         assert_eq!(body_of("rib_left_4"), Some("chest"));
         assert_eq!(body_of("sinus_frontal"), None);
+        assert_eq!(body_of("lower_left_canine_fdi33"), Some("jaw"));
+        assert_eq!(body_of("lower_left_canine_pulp_fdi133"), None);
     }
 
     #[test]

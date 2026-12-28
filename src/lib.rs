@@ -12,6 +12,7 @@ pub mod model;
 pub mod picture;
 pub mod refine;
 pub mod store;
+pub mod survey;
 pub mod volume;
 pub mod wall;
 

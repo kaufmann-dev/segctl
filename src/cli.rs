@@ -15,6 +15,7 @@ use crate::{
     model::{self, Preset},
     refine,
     store::{DEFAULT_DIR, ScanMeta, Store, check_name},
+    survey,
     volume::{Volume, write_nifti},
 };
 
@@ -69,6 +70,20 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// List doubtful places, worst first, as maskctl selections with pictures
+    Survey {
+        /// Only this voxel box
+        #[arg(long = "box", num_args = 6, value_names = ["X0", "Y0", "Z0", "X1", "Y1", "Z1"])]
+        bbox: Vec<u32>,
+        /// Number of places to return
+        #[arg(long, default_value_t = 12)]
+        limit: usize,
+        /// Folder of the maskctl workspace
+        #[arg(long, default_value = ".maskwork")]
+        out: PathBuf,
+        #[arg(short, long)]
+        branch: Option<String>,
+    },
     /// Recompute the bone in one box from scans and models, as maskctl previews
     Refine {
         #[arg(long = "box", num_args = 6, required = true, value_names = ["X0", "Y0", "Z0", "X1", "Y1", "Z1"])]
@@ -76,14 +91,11 @@ enum Command {
         /// Trust in the model
         #[arg(long, default_value_t = 1.0)]
         model: f64,
-        /// How strongly the border follows edges in the scan
-        #[arg(long, default_value_t = 1.0)]
-        edge: f64,
         /// Add thin walls that the scan shows
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, default_value_t = 0.5)]
         wall: f64,
         /// Remove bone that lies in air
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, default_value_t = 0.5)]
         air: f64,
         /// More (positive) or less (negative) bone everywhere
         #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
@@ -229,10 +241,23 @@ fn dispatch(cli: Cli) -> Result<Value> {
         Command::Engine(command) => engine(command),
         Command::Scan(command) => scan(root, command),
         Command::Align { primary } => align::run(&Store::open(root)?, &primary),
+        Command::Survey {
+            bbox,
+            limit,
+            out,
+            branch,
+        } => survey::run(
+            &Store::open(root)?,
+            &survey::Options {
+                workspace: &out,
+                branch: branch.as_deref(),
+                bbox: voxel_box(&bbox)?,
+                limit,
+            },
+        ),
         Command::Refine {
             bbox,
             model,
-            edge,
             wall,
             air,
             bias,
@@ -250,7 +275,6 @@ fn dispatch(cli: Cli) -> Result<Value> {
                 bbox: voxel_box(&bbox)?.ok_or_else(|| Error::usage("--box needs 6 numbers"))?,
                 weights: refine::Weights {
                     model,
-                    edge,
                     wall,
                     air,
                     bias,

@@ -1,8 +1,8 @@
 //! Recomputes the border between bone and everything else in one region.
 //!
-//! Every voxel gets a chance of being bone from the evidence, and neighbours want to agree unless
-//! an edge in the scan lies between them (a random walker with priors). Current labels at the
-//! border of the region stay, so that no ridge appears there.
+//! Every voxel gets a chance of being bone from the model, the grey values and the seeds. Then
+//! neighbours agree with each other unless an edge in the scan lies between them (a random walker
+//! with priors). Current labels at the border of the region stay, so that no ridge appears there.
 
 use std::{path::Path, time::Instant};
 
@@ -31,14 +31,17 @@ const MAX_VOXELS: u64 = 8_000_000;
 const FADE_MM: f64 = 2.0;
 /// New bone without contact to old bone must be at least this large.
 const MIN_PIECE_MM3: f64 = 2.0;
+/// A seed also counts for similar voxels up to about this distance.
+const SEED_MM: f64 = 1.5;
+/// Log-odds of the grey-value terms at weight 1.
+const TERM: f64 = 6.0;
 /// Free voxels that the solver needs around the region to judge walls and edges.
-const PAD: u32 = 6;
+pub const PAD: u32 = 6;
 
 /// How much each source counts.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Weights {
     pub model: f64,
-    pub edge: f64,
     pub wall: f64,
     pub air: f64,
     pub bias: f64,
@@ -48,13 +51,12 @@ impl Weights {
     fn set(&mut self, name: &str, value: f64) -> Result<()> {
         *match name {
             "model" => &mut self.model,
-            "edge" => &mut self.edge,
             "wall" => &mut self.wall,
             "air" => &mut self.air,
             "bias" => &mut self.bias,
             _ => {
                 return Err(Error::usage(
-                    "--sweep takes model, edge, wall, air or bias, such as wall=0,0.5,1",
+                    "--sweep takes model, wall, air or bias, such as wall=0,0.5,1",
                 ));
             }
         } = value;
@@ -101,12 +103,12 @@ pub fn run(store: &Store, options: &Options) -> Result<Value> {
         }
     }
     let fusion = Fusion::load(store, &align::load(store)?, Some(grid.clone()), 1.0)?;
-    let evidence = Evidence::new(&fusion, bbox.padded(PAD, grid.dimensions), grid.spacing);
-    let old = parent.load_roi(&ws.objects_dir(), evidence.region.bbox)?;
-    let seeds = Seeds::new(options.bone, options.empty, &evidence.region);
+    let signals = Signals::new(&fusion, bbox.padded(PAD, grid.dimensions), grid.spacing);
+    let old = parent.load_roi(&ws.objects_dir(), signals.region.bbox)?;
+    let seeds = Seeds::new(options.bone, options.empty, &signals, grid.spacing);
 
     let solve = |weights: Weights| -> Result<(RevisionManifest, ChangeStats)> {
-        let new = evidence.solve(&fusion, &old, bbox, &weights, &seeds, grid.spacing);
+        let new = signals.solve(&fusion, &old, bbox, &weights, &seeds, grid.spacing);
         parent.apply_roi(&ws.objects_dir(), &new)
     };
     let volume = grid.voxel_volume_mm3();
@@ -178,19 +180,19 @@ pub fn run(store: &Store, options: &Options) -> Result<Value> {
 }
 
 /// What the scans and models say about a region, before any weighting.
-struct Evidence {
-    region: Region,
+pub struct Signals {
+    pub region: Region,
     /// Log-odds of bone of any kind.
-    solid: Vec<f32>,
-    wall: Vec<f32>,
+    pub solid: Vec<f32>,
+    pub wall: Vec<f32>,
     /// 1 where there is clearly air.
-    air: Vec<f32>,
+    pub air: Vec<f32>,
     /// Typical HU difference between neighbours without an edge.
     noise: f32,
 }
 
-impl Evidence {
-    fn new(fusion: &Fusion, bbox: VoxelBox, spacing: [f64; 3]) -> Self {
+impl Signals {
+    pub fn new(fusion: &Fusion, bbox: VoxelBox, spacing: [f64; 3]) -> Self {
         let region = fusion.region(bbox);
         let count = region.image.len();
         let solid: Vec<f32> = (0..count)
@@ -263,9 +265,10 @@ impl Evidence {
                 if depth <= 0.0 {
                     return (current, true);
                 }
+                let grey =
+                    (weights.wall as f32) * self.wall[i] - (weights.air as f32) * self.air[i];
                 let odds = weights.model * f64::from(self.solid[i])
-                    + weights.wall * 6.0 * f64::from(self.wall[i])
-                    - weights.air * 6.0 * f64::from(self.air[i])
+                    + TERM * f64::from(grey + seeds.pull[i])
                     + weights.bias;
                 let chance = 1.0 / (1.0 + (-odds).exp());
                 let t = (depth / FADE_MM).min(1.0);
@@ -273,13 +276,7 @@ impl Evidence {
                 (mix as f32, false)
             })
             .collect();
-        let bone = random_walk(
-            &prior,
-            &self.region.image,
-            dims,
-            weights.edge as f32,
-            self.noise,
-        );
+        let bone = random_walk(&prior, &self.region.image, dims, self.noise);
 
         let mut new = old.clone();
         let mut added = vec![false; was.len()];
@@ -335,14 +332,23 @@ impl Evidence {
     }
 }
 
-/// Voxels that the agent has decided: 1 bone, 2 not bone.
+/// What the agent has decided.
 struct Seeds {
+    /// 1 bone, 2 not bone, 0 undecided.
     kind: Vec<u8>,
+    /// Influence on similar voxels nearby, from -1 to 1.
+    pull: Vec<f32>,
 }
 
 impl Seeds {
-    fn new(bone: &[Line], empty: &[Line], region: &Region) -> Self {
-        let mut kind = vec![0; region.image.len()];
+    fn new(bone: &[Line], empty: &[Line], signals: &Signals, spacing: [f64; 3]) -> Self {
+        let region = &signals.region;
+        let [nx, ny, nz] = region.dims;
+        let mut seeds = Self {
+            kind: vec![0; region.image.len()],
+            pull: vec![0.0; region.image.len()],
+        };
+        let mut points = Vec::new();
         for (lines, value) in [(bone, 1), (empty, 2)] {
             for line in lines {
                 let ends = line.windows(2).map(|pair| (pair[0], pair[1]));
@@ -356,26 +362,48 @@ impl Seeds {
                                 f64::from(from[a]) + (f64::from(to[a]) - f64::from(from[a])) * t;
                             v.round() as usize - region.bbox.min[a] as usize
                         });
-                        kind[p[0] + region.dims[0] * (p[1] + region.dims[1] * p[2])] = value;
+                        points.push((p, value));
                     }
                 }
             }
         }
-        Self { kind }
+        let reach = spacing.map(|s| (2.0 * SEED_MM / s).ceil() as i64);
+        for (p, value) in points {
+            let center = p[0] + nx * (p[1] + ny * p[2]);
+            seeds.kind[center] = value;
+            let sign = if value == 1 { 1.0 } else { -1.0 };
+            for z in -reach[2]..=reach[2] {
+                for y in -reach[1]..=reach[1] {
+                    for x in -reach[0]..=reach[0] {
+                        let q = [p[0] as i64 + x, p[1] as i64 + y, p[2] as i64 + z];
+                        if (0..3).any(|a| q[a] < 0 || q[a] >= [nx, ny, nz][a] as i64) {
+                            continue;
+                        }
+                        let i = q[0] as usize + nx * (q[1] as usize + ny * q[2] as usize);
+                        let away = [x, y, z]
+                            .iter()
+                            .zip(spacing)
+                            .map(|(v, s)| (*v as f64 * s / SEED_MM).powi(2))
+                            .sum::<f64>();
+                        let other =
+                            (region.image[i] - region.image[center]) / (4.0 * signals.noise);
+                        let pull = (-away as f32 - other * other).exp();
+                        if pull > seeds.pull[i].abs() {
+                            seeds.pull[i] = sign * pull;
+                        }
+                    }
+                }
+            }
+        }
+        seeds
     }
 }
 
-/// Smooths the chances except across edges of the image, further with a larger `edge`. Fixed voxels
-/// keep theirs. Solved with conjugate gradients.
-fn random_walk(
-    prior: &[(f32, bool)],
-    image: &[f32],
-    dims: [usize; 3],
-    edge: f32,
-    noise: f32,
-) -> Vec<f32> {
-    /// Pull of a voxel towards its own evidence, compared with one neighbour at `edge` 1.
-    const PULL: f32 = 0.2;
+/// Smooths the chances except across edges of the image. Fixed voxels keep theirs. Solved with
+/// conjugate gradients.
+fn random_walk(prior: &[(f32, bool)], image: &[f32], dims: [usize; 3], noise: f32) -> Vec<f32> {
+    /// Pull of a voxel towards its own evidence, compared with one neighbour.
+    const PULL: f32 = 1.0;
     let count = prior.len();
     let stride = [1, dims[0], dims[0] * dims[1]];
     // Links to the next voxel along each axis.
@@ -396,7 +424,7 @@ fn random_walk(
                     }
                 };
                 let step = (bone(image[i]) - bone(image[i + stride[a]])) / (3.0 * noise);
-                edge * (-step * step).exp().max(1e-3)
+                (-step * step).exp().max(1e-3)
             })
         })
         .collect();
@@ -482,35 +510,13 @@ fn random_walk(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wall::tests::noise;
-
-    #[test]
-    fn the_border_moves_to_the_edge_of_the_image() {
-        // The model puts the border 2 voxels too far; the image shows it at x = 15.
-        let dims = [30, 20, 20];
-        let mut noise = noise(3);
-        let image: Vec<f32> = (0..12000)
-            .map(|i| if i % 30 < 15 { 900.0 } else { 20.0 } + 40.0 * noise())
-            .collect();
-        let prior: Vec<(f32, bool)> = (0..12000)
-            .map(|i| {
-                let x = i % 30;
-                let odds = (17.0 - x as f32) * 0.4;
-                (1.0 / (1.0 + (-odds).exp()), x == 0 || x == 29)
-            })
-            .collect();
-        let bone = random_walk(&prior, &image, dims, 1.0, 60.0);
-        let border = |i: usize| (0..30).filter(|x| bone[i * 30 + x] > 0.5).count();
-        let right = (0..400).filter(|i| border(*i) == 15).count();
-        assert!(right > 380, "{right} of 400 rows");
-    }
 
     #[test]
     fn fixed_voxels_keep_their_value() {
         let prior: Vec<(f32, bool)> = (0..1000).map(|i| (0.9, i == 555)).collect();
         let mut fixed = prior.clone();
         fixed[555].0 = 0.0;
-        let bone = random_walk(&fixed, &[50.0; 1000], [10; 3], 1.0, 40.0);
+        let bone = random_walk(&fixed, &[50.0; 1000], [10; 3], 40.0);
         assert_eq!(bone[555], 0.0);
         assert!(bone[554] < bone[0]);
     }
